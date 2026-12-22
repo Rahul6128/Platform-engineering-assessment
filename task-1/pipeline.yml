@@ -1,0 +1,75 @@
+# UNTESTED: design only. Copy to .github/workflows/ to use it.
+# Assumes ECS clusters, services, ECR repository and OIDC role already exist.
+name: release
+on:
+  push:
+    branches: [main]
+permissions:
+  id-token: write
+  contents: read
+concurrency: release
+env:
+  AWS_REGION: ap-south-1
+  ECR_REPO: placement-api
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: make test   # PSEUDOCODE: project's own test command
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - uses: docker/setup-buildx-action@v3
+      - id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPO }}:${{ github.sha }}
+
+  staging:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - run: >
+          bash task-1/deploy.sh staging placement-api
+          "${{ steps.ecr.outputs.registry }}/${ECR_REPO}@${{ needs.build.outputs.digest }}"
+          "${{ vars.HEALTH_URL }}"
+
+  production:
+    needs: [build, staging]
+    runs-on: ubuntu-latest
+    environment: production   # manual approval is configured on this environment
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - run: >
+          bash task-1/deploy.sh production placement-api
+          "${{ steps.ecr.outputs.registry }}/${ECR_REPO}@${{ needs.build.outputs.digest }}"
+          "${{ vars.HEALTH_URL }}"
